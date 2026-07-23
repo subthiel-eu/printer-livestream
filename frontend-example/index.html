@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Drucker-Livestream — Beispiel-Player (go2rtc MSE)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; background: #111; color: #eee; }
+    video { width: 100%; border-radius: 8px; background: #000; }
+    .meta { display: flex; gap: 1.5rem; margin-top: .75rem; font-size: .9rem; color: #aaa; }
+    .offline { color: #888; text-align: center; padding: 3rem 1rem; border: 1px dashed #444; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Live aus der Werkstatt</h1>
+  <div id="app"><p class="offline">Lade Druckerstatus …</p></div>
+
+  <script>
+    // Anpassen: dein n8n-Webhook (liefert die printers-JSON, siehe README)
+    const PRINTERS_API = 'https://workflow.example.com/webhook/printers';
+
+    // Minimaler MSE-Client fuer go2rtc (fMP4 ueber WebSocket).
+    function attachMse(video, wsUrl) {
+      const ms = new MediaSource();
+      const queue = [];
+      let ws = null, sb = null, started = false;
+
+      ms.addEventListener('sourceopen', () => {
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+        // Codecs anfordern, die MSE in gaengigen Browsern abspielen kann
+        ws.onopen = () => ws.send(JSON.stringify({
+          type: 'mse',
+          value: 'avc1.640029,avc1.64002A,hvc1.1.6.L153.B0,mp4a.40.2,opus',
+        }));
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'mse') {
+              sb = ms.addSourceBuffer(msg.value);
+              sb.mode = 'segments';
+              sb.addEventListener('updateend', flush);
+            }
+            return;
+          }
+          queue.push(ev.data);
+          flush();
+        };
+      });
+
+      function flush() {
+        if (!sb || sb.updating || queue.length === 0) return;
+        const buf = sb.buffered;
+        // Am Live-Rand bleiben und den Puffer klein halten
+        if (buf.length && started && buf.end(buf.length - 1) - video.currentTime > 5) {
+          video.currentTime = buf.end(buf.length - 1) - 1;
+        }
+        if (buf.length && video.currentTime - buf.start(0) > 30) {
+          sb.remove(buf.start(0), video.currentTime - 15);
+          return; // updateend ruft flush erneut auf
+        }
+        sb.appendBuffer(queue.shift());
+        if (!started) { started = true; video.play().catch(() => {}); }
+      }
+
+      video.src = URL.createObjectURL(ms);
+      return () => { ws?.close(); URL.revokeObjectURL(video.src); };
+    }
+
+    async function init() {
+      const app = document.getElementById('app');
+      try {
+        const { printers } = await (await fetch(PRINTERS_API)).json();
+        if (!printers.length) {
+          app.innerHTML = '<p class="offline">Gerade kein oeffentlicher Druck — schau spaeter vorbei!</p>';
+          return;
+        }
+        const p = printers[0];
+        app.innerHTML = `
+          <video muted playsinline poster="${p.stream.poster}"></video>
+          <div class="meta">
+            <span>${p.name} · ${p.job ?? ''}</span>
+            <span>${p.progress ?? '–'} % · Layer ${p.layer?.current ?? '–'}/${p.layer?.total ?? '–'}</span>
+            <span>Duese ${p.temps?.nozzle ?? '–'} °C · Bett ${p.temps?.bed ?? '–'} °C</span>
+          </div>`;
+        attachMse(app.querySelector('video'), p.stream.ws);
+      } catch (e) {
+        app.innerHTML = '<p class="offline">Status nicht erreichbar.</p>';
+      }
+    }
+    init();
+  </script>
+</body>
+</html>

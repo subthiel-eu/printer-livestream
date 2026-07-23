@@ -1,0 +1,332 @@
+{
+  "name": "Subthiel Live-Druckerstatus",
+  "nodes": [
+    {
+      "parameters": {
+        "topics": "device/+/report",
+        "options": {
+          "jsonParseBody": true
+        }
+      },
+      "id": "b7e3c8a1-1a2b-4c3d-9e4f-1a2b3c4d5e6f",
+      "name": "H2S Report",
+      "type": "n8n-nodes-base.mqttTrigger",
+      "typeVersion": 1,
+      "position": [
+        260,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Druckerliste pflegen: id frei wählbar (taucht in Stream-URLs auf),\n// serial = Seriennummer (MQTT-Topic), ip + accessCode für die RTSPS-Quelle.\nconst PRINTERS = [\n  { id: 'h2s-1', name: 'H2S', model: 'H2S', serial: 'REPLACE_SERIAL', ip: 'REPLACE_IP', accessCode: 'REPLACE_ACCESS_CODE' },\n];\nconst GO2RTC = 'http://go2rtc:1984';\n\nconst sd = $getWorkflowStaticData('global');\nsd.printers ??= {};\nconst actions = [];\n\nfor (const item of $input.all()) {\n  const topic = item.json.topic ?? '';\n  const serial = topic.split('/')[1];\n  const cfg = PRINTERS.find((p) => p.serial === serial);\n  const report = item.json.message?.print ?? item.json.print;\n  if (!cfg || !report) continue;\n\n  // Diffs zu einem Gesamtbild mergen (X1/H2 senden Teil-Reports)\n  const st = (sd.printers[serial] ??= { data: {}, public: false });\n  Object.assign(st.data, report);\n  st.updated = Date.now();\n\n  const d = st.data;\n  const printing = ['RUNNING', 'PAUSE', 'PREPARE'].includes(d.gcode_state);\n  const jobName = d.subtask_name || d.gcode_file || '';\n  const isPublic = printing && /^live[_-]/i.test(jobName);\n\n  if (isPublic !== st.public) {\n    st.public = isPublic;\n    if (isPublic) {\n      st.publicSince = Date.now();\n    } else {\n      delete st.publicSince;\n      delete st.ytVideoId;\n    }\n    actions.push(isPublic\n      ? { json: { method: 'PUT', url: `${GO2RTC}/api/streams?name=${cfg.id}&src=${encodeURIComponent(`rtsps://bblp:${cfg.accessCode}@${cfg.ip}:322/streaming/live/1`)}` } }\n      : { json: { method: 'DELETE', url: `${GO2RTC}/api/streams?src=${cfg.id}` } });\n  }\n}\nreturn actions;"
+      },
+      "id": "c1d2e3f4-2b3c-4d5e-8f9a-2b3c4d5e6f7a",
+      "name": "Status mergen & Aktion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.method }}",
+        "url": "={{ $json.url }}",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "id": "d2e3f4a5-3c4d-5e6f-9a0b-3c4d5e6f7a8b",
+      "name": "go2rtc aktualisieren",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "printers",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "https://subthiel.eu,https://www.subthiel.eu,https://subthiel.de,http://localhost:5173"
+        }
+      },
+      "id": "e3f4a5b6-4d5e-6f7a-0b1c-4d5e6f7a8b9c",
+      "name": "Webhook printers",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "f4a5b6c7-5e6f-7a8b-1c2d-5e6f7a8b9c0d",
+      "position": [
+        260,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gleiche PRINTERS-Liste wie im Merge-Node (bewusst dupliziert — n8n-Code-Nodes\n// teilen keinen Scope; bei Änderungen BEIDE pflegen).\nconst PRINTERS = [\n  { id: 'h2s-1', name: 'H2S', model: 'H2S', serial: 'REPLACE_SERIAL' },\n];\nconst STREAM = 'https://stream.example.com';\n\nconst num = (x) => (x == null || x === '' ? null : (Number.isFinite(Number(x)) ? Number(x) : null));\n\nconst sd = $getWorkflowStaticData('global');\nconst printers = [];\n\nfor (const cfg of PRINTERS) {\n  const st = sd.printers?.[cfg.serial];\n  if (!st?.public || !st.data) continue;\n  if (Date.now() - (st.updated ?? 0) > 5 * 60_000) continue; // veraltet → raus\n  const d = st.data;\n\n  // Aktives Filament: Die H2-Serie meldet den aktiven Slot in\n  // device.extruder.info[0].snow als (ams_id << 8) | tray_id — ams.tray_now\n  // ist dort nur der LOKALE Tray-Index und bei mehreren AMS mehrdeutig.\n  // Fallback (X1-Semantik): ams.tray_now als globaler Index unit*4+tray.\n  const snow = Number(d.device?.extruder?.info?.[0]?.snow);\n  let unitId = null;\n  let trayId = null;\n  if (Number.isFinite(snow) && snow >= 0 && snow < 0xff00) {\n    unitId = snow >> 8;\n    trayId = snow & 0xff;\n  } else {\n    const trayNow = Number(d.ams?.tray_now);\n    if (Number.isFinite(trayNow) && trayNow < 128) {\n      unitId = Math.floor(trayNow / 4);\n      trayId = trayNow % 4;\n    }\n  }\n  let tray = null;\n  let traySlot = null;\n  if (unitId != null) {\n    for (const unit of d.ams?.ams ?? []) {\n      if (Number(unit.id) !== unitId) continue;\n      for (const t of unit.tray ?? []) {\n        if (Number(t.id) === trayId) {\n          tray = t;\n          traySlot = unitId < 4 ? unitId * 4 + trayId + 1 : null;\n        }\n      }\n    }\n  }\n\n  printers.push({\n    id: cfg.id,\n    name: cfg.name,\n    model: cfg.model,\n    state: d.gcode_state === 'PAUSE' ? 'paused' : 'printing',\n    stage: num(d.stg_cur),\n    job: String(d.subtask_name || d.gcode_file || '')\n      .replace(/^live[_-]/i, '').replace(/\\.gcode(\\.3mf)?$/i, '').replace(/\\.3mf$/i, ''),\n    progress: num(d.mc_percent),\n    remaining_min: num(d.mc_remaining_time),\n    elapsed_min: st.publicSince ? Math.round((Date.now() - st.publicSince) / 60000) : null,\n    layer: d.layer_num != null ? { current: num(d.layer_num), total: num(d.total_layer_num) } : null,\n    nozzle: d.nozzle_diameter ? { diameter: String(d.nozzle_diameter), type: d.nozzle_type ?? null } : null,\n    filament: tray?.tray_type ? { material: tray.tray_type, color: tray.tray_color ? `#${String(tray.tray_color).slice(0, 6)}` : null, slot: traySlot } : null,\n    temps: {\n      nozzle: num(d.nozzle_temper),\n      bed: num(d.bed_temper),\n      chamber: num(d.chamber_temper),\n    },\n    thumbnail: null,\n    youtube: st.ytVideoId ?? null,\n    stream: {\n      ws: `wss://stream.example.com/api/ws?src=${cfg.id}`,\n      poster: `${STREAM}/api/frame.jpeg?src=${cfg.id}`,\n    },\n  });\n}\n\nreturn [{ json: { updated: new Date().toISOString(), printers } }];"
+      },
+      "id": "a5b6c7d8-6f7a-8b9c-2d3e-6f7a8b9c0d1e",
+      "name": "Antwort bauen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "public, max-age=10"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b6c7d8e9-7a8b-9c0d-3e4f-7a8b9c0d1e2f",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        700,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "e6c89355-1494-4ce6-93fd-a87d3d41b928",
+      "name": "YT Takt",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        260,
+        700
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prueft, ob ein oeffentlicher Druck laeuft, dem noch keine YouTube-Video-ID\n// zugeordnet ist. YouTube legt den (nicht gelisteten) Broadcast beim\n// RTMP-Datenempfang selbst an - hier wird nur die ID nachgeschlagen.\nconst sd = $getWorkflowStaticData('global');\nconst needs = Object.values(sd.printers ?? {}).some((st) => st.public && !st.ytVideoId);\nreturn needs ? [{ json: {} }] : [];"
+      },
+      "id": "c0a12abb-ea07-4bdf-a937-697d2a82e17e",
+      "name": "YT nötig?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id&broadcastStatus=active&mine=true",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "youTubeOAuth2Api",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "id": "18e751b6-d045-4eb1-ab75-ed1043273d3c",
+      "name": "YT aktiver Broadcast",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Traegt die gefundene Video-ID bei allen oeffentlichen Druckern ohne ID ein\n// (ein Kanal = ein Broadcast; bei mehreren Druckern teilen sie sich den Stream).\nconst sd = $getWorkflowStaticData('global');\nconst id = $json.items?.[0]?.id ?? null;\nif (id) {\n  for (const st of Object.values(sd.printers ?? {})) {\n    if (st.public && !st.ytVideoId) st.ytVideoId = id;\n  }\n}\nreturn [{ json: { videoId: id } }];"
+      },
+      "id": "b4f729da-876c-463b-8e73-36f2b5588086",
+      "name": "YT VideoId speichern",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "f4a5b6c7-5e6f-4a8b-9c0d-5e6f7a8b9c0d",
+      "name": "Reconcile Takt",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        260,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "url": "http://go2rtc:1984/api/streams",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "id": "a5b6c7d8-6f7a-4b9c-8d1e-6f7a8b9c0d1e",
+      "name": "go2rtc Streams lesen",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Selbstheilung nach go2rtc-Neustart: legt fehlende Streams für öffentliche\n// Drucke neu an (go2rtc hält Streams nur im RAM; regulär entstehen sie nur\n// beim Statuswechsel im Merge-Node). PUT nur, wenn der Stream fehlt, damit\n// laufende Zuschauer-Verbindungen nicht unterbrochen werden.\n// PRINTERS wie im Merge-Node (bei Änderungen ALLE Code-Nodes pflegen).\nconst PRINTERS = [\n  { id: 'h2s-1', name: 'H2S', model: 'H2S', serial: 'REPLACE_SERIAL', ip: 'REPLACE_IP', accessCode: 'REPLACE_ACCESS_CODE' },\n];\nconst GO2RTC = 'http://go2rtc:1984';\n\nconst sd = $getWorkflowStaticData('global');\nconst existing = $input.first()?.json ?? {};\nconst actions = [];\n\nfor (const [serial, st] of Object.entries(sd.printers ?? {})) {\n  const cfg = PRINTERS.find((p) => p.serial === serial);\n  if (!cfg || !st.public || existing[cfg.id] !== undefined) continue;\n  actions.push({ json: { method: 'PUT', url: `${GO2RTC}/api/streams?name=${cfg.id}&src=${encodeURIComponent(`rtsps://bblp:${cfg.accessCode}@${cfg.ip}:322/streaming/live/1`)}` } });\n}\nreturn actions;"
+      },
+      "id": "b6c7d8e9-7a8b-4c0d-9e2f-7a8b9c0d1e2f",
+      "name": "Stream sicherstellen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        460
+      ]
+    }
+  ],
+  "connections": {
+    "H2S Report": {
+      "main": [
+        [
+          {
+            "node": "Status mergen & Aktion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status mergen & Aktion": {
+      "main": [
+        [
+          {
+            "node": "go2rtc aktualisieren",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook printers": {
+      "main": [
+        [
+          {
+            "node": "Antwort bauen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Antwort bauen": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YT Takt": {
+      "main": [
+        [
+          {
+            "node": "YT nötig?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YT nötig?": {
+      "main": [
+        [
+          {
+            "node": "YT aktiver Broadcast",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YT aktiver Broadcast": {
+      "main": [
+        [
+          {
+            "node": "YT VideoId speichern",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile Takt": {
+      "main": [
+        [
+          {
+            "node": "go2rtc Streams lesen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "go2rtc Streams lesen": {
+      "main": [
+        [
+          {
+            "node": "Stream sicherstellen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stream sicherstellen": {
+      "main": [
+        [
+          {
+            "node": "go2rtc aktualisieren",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {}
+}

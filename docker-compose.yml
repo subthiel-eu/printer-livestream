@@ -1,0 +1,40 @@
+# Bambu-Lab-Drucker-Livestream: go2rtc liefert die RTSPS-Kamera des Druckers
+# als WebRTC (fluessig, ~0,5 s Latenz) bzw. MSE/WebSocket-Fallback an deine
+# Stream-Domain. Routing/TLS macht ein vorhandener Traefik; die Streams werden
+# zur Laufzeit von n8n an-/abgeschaltet (nur Jobs mit "live_"-Praefix sind
+# oeffentlich) — es liegen keine Secrets in diesem Stack.
+#
+# api.origin "*" ist Pflicht: ohne sie lehnt go2rtc Cross-Origin-WebSockets ab
+# (Signaling + MSE von deiner Website). WebRTC-Medien: intern direkt Port 8555,
+# von extern ueber einen UDP-Port-Forward (z. B. UDP 4443 -> <server-ip>:8555,
+# dann "stun:4443" als Kandidat). Ohne Forward faellt der Player auf MSE zurueck.
+#
+# Anpassen: stream.example.com, die candidates-IPs (LAN-IP(s) deines Servers)
+# und ggf. Entrypoint-/Certresolver-Namen deines Traefik.
+services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    container_name: go2rtc
+    restart: unless-stopped
+    networks:
+      - internal-net
+    ports:
+      - "8555:8555/tcp"
+      - "8555:8555/udp"
+    command:
+      - go2rtc
+      - -config
+      - '{"api":{"origin":"*"},"webrtc":{"listen":":8555","candidates":["192.168.1.10:8555","stun:4443"]}}'
+    labels:
+      traefik.enable: "true"
+      # Nur die lesenden Stream-Endpunkte sind oeffentlich — Admin-UI/REST-API
+      # (/api/streams etc.) matchen nicht und bleiben Netz-intern fuer n8n.
+      traefik.http.routers.go2rtc.rule: "Host(`stream.example.com`) && (PathPrefix(`/api/ws`) || PathPrefix(`/api/frame.jpeg`))"
+      traefik.http.routers.go2rtc.entrypoints: websecure
+      traefik.http.routers.go2rtc.tls: "true"
+      traefik.http.routers.go2rtc.tls.certresolver: letsencrypt
+      traefik.http.services.go2rtc.loadbalancer.server.port: "1984"
+
+networks:
+  internal-net:
+    external: true
